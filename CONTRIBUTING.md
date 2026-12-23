@@ -31,4 +31,4 @@
 
 ## 代码地图
 
-`src/main.cpp` 为单文件程序：ATK HID 协议 → PnP 只读回退 → 状态调度 → iOS 风格绘制 → 32×16 任务栏子窗与即时 tooltip。实现可在 Release 下 `-Os -static -s` 编译；请避免引入依赖或常驻线程。
+`src/main.cpp` 为单文件程序：ATK HID 协议 → PnP 只读回退 → 状态调度 → iOS 风格绘制 → 32×16 任务栏子窗与即时自绘信息卡（淡入淡出、自适应宽度）。实现可在 Release 下 `-Os -static -s` 编译；请避免引入依赖或常驻线程。

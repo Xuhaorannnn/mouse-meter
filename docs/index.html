@@ -34,11 +34,11 @@ footer{padding:34px 0 50px;color:#777;font-size:13px}footer a{text-decoration:no
 <nav><div class="brand">鼠量 <span>MOUSEMETER</span></div><small>Windows 11 · 原生小工具</small></nav>
 <header class="hero">
 <div>
-<span class="eyebrow">v1.1.0-beta.1 · 轻到几乎忘记它存在</span>
+<span class="eyebrow">v1.1.0-beta.2 · 轻到几乎忘记它存在</span>
 <h1>鼠标电量，<br><em>就在任务栏。</em></h1>
 <p class="lede">一枚安静、透明、常显的电池。像 iPhone 状态栏一样一眼读懂：白的是余量，绿的是充电，红的是低电量，灰的是休眠。</p>
-<div class="cta"><a class="btn primary" href="https://github.com/Xuhaorannnn/mouse-meter/releases/download/v1.0.0/MouseMeter-1.0.0-win-x64.zip">下载稳定预览 v1.0</a><a class="btn" href="https://github.com/Xuhaorannnn/mouse-meter/releases/download/v1.1.0-beta.1/MouseMeter-1.1.0-beta.1-win-x64.zip">下载 v1.1 beta（实验 PnP）</a><a class="btn" href="https://github.com/Xuhaorannnn/mouse-meter/releases/download/v1.1.0-beta.1/MouseMeter-1.1.0-beta.1-github-source.zip">源码包（含 GitHub Actions）</a><a class="btn" href="https://github.com/Xuhaorannnn/mouse-meter" rel="noopener">GitHub 仓库</a><a class="btn" href="#how">先看看它长什么样</a></div>
-<p class="fine">免费核心版 · 稳定版单文件 72 KiB · beta 76 KiB · 无网络权限 · 无遥测 · 无后台服务</p>
+<div class="cta"><a class="btn primary" href="https://github.com/Xuhaorannnn/mouse-meter/releases/download/v1.1.0-beta.2/MouseMeter-1.1.0-beta.2-win-x64.zip">下载 v1.1 beta.2（最新）</a><a class="btn" href="https://github.com/Xuhaorannnn/mouse-meter/releases/download/v1.1.0-beta.2/MouseMeter-1.1.0-beta.2-win-x64.zip">下载 v1.1 beta（最新）</a><a class="btn" href="https://github.com/Xuhaorannnn/mouse-meter/releases/download/v1.1.0-beta.2/MouseMeter-1.1.0-beta.2-github-source.zip">源码包（含 GitHub Actions）</a><a class="btn" href="https://github.com/Xuhaorannnn/mouse-meter" rel="noopener">GitHub 仓库</a><a class="btn" href="#how">先看看它长什么样</a></div>
+<p class="fine">免费核心版 · 单文件约 81 KiB · 无网络权限 · 无遥测 · 无后台服务</p>
 </div>
 <div class="card"><img src="assets/showcase.png" alt="鼠量 MouseMeter 透明电池图标设计展示"></div>
 </header>
@@ -52,14 +52,14 @@ footer{padding:34px 0 50px;color:#777;font-size:13px}footer a{text-decoration:no
 <h2>好看，但不只好看。</h2><p class="sub">它把一个小工具该做对的事认真做好：不抢眼、不添乱、不打扰。</p>
 <div class="grid">
 <div class="tile"><div class="ico">◧</div><h3>真·1×2 整体</h3><p>32×16 px 画布，任务栏子窗口原生绘制。关闭托盘面板不闪、重启 Explorer 自动回来。</p></div>
-<div class="tile"><div class="ico">◉</div><h3>悬停即读</h3><p>原生 tooltip 显示百分比、供电状态、电压；充电百分比随时间估算并明确标注“估算”。</p></div>
+<div class="tile"><div class="ico">◉</div><h3>悬停即读</h3><p>悬停立即出现自绘深色玻璃信息卡，显示百分比、供电状态、电压；淡入淡出、自适应宽度、刷新不闪烁。</p></div>
 <div class="tile"><div class="ico">⌁</div><h3>为省电而克制</h3><p>休眠约 5 秒一轮，正常 3 秒；不驻留服务进程、不联网、游戏时不抢焦点。</p></div>
 </div>
 </div></section>
 
 <section><div class="wrap">
 <h2>轻，是设计出来的。</h2><p class="sub">原生 Win32 + GDI+，没有 Electron，没有 WebView，没有安装器守护进程。</p>
-<div class="facts"><div class="fact"><b>72 KiB</b><span>单个可执行文件</span></div><div class="fact"><b>~2.9 MB</b><span>实测私有内存</span></div><div class="fact"><b>0 ms</b><span>静置 3 秒 CPU 增量</span></div><div class="fact"><b>0</b><span>网络请求 / 遥测 / 账号</span></div></div>
+<div class="facts"><div class="fact"><b>81 KiB</b><span>单个可执行文件</span></div><div class="fact"><b>~2.9 MB</b><span>实测私有内存</span></div><div class="fact"><b>0 ms</b><span>静置 3 秒 CPU 增量</span></div><div class="fact"><b>0</b><span>网络请求 / 遥测 / 账号</span></div></div>
 <p class="fine" style="margin-top:14px">实测环境：Windows 11 x64、2560×1440、100% DPI。占用随系统版本、任务栏主题与交互状态略有波动。</p>
 </div></section>
 
@@ -72,7 +72,7 @@ footer{padding:34px 0 50px;color:#777;font-size:13px}footer a{text-decoration:no
 <tr><td>蓝牙 GATT 0x180F / 标准 HID Battery Strength</td><td>通用版后续路线</td><td><b>规划中</b></td></tr>
 <tr><td>Logitech HID++、Razer、SteelSeries 等</td><td>厂商 HID 协议适配</td><td><b>设计为可插拔适配器 · 开发中</b></td></tr>
 </tbody></table>
-<p class="note" style="margin-top:18px"><b>稳定预览 v1.0：</b>已在 ATK 8K 接收器与 ATK X1 Ultimate 上验证。<b>v1.1 beta</b> 增加 Windows PnP 通用电量回退：找不到 ATK HID 时只读系统暴露的 0–100 电量；它没有充电位/电压，且本机无第二只鼠标，<b>尚未取得非 ATK 真机阳性结果</b>。这不是全品牌通用版，不夸大兼容范围。</p>
+<p class="note" style="margin-top:18px"><b>v1.1.0-beta.2：</b>ATK 8K 接收器与 ATK X1 Ultimate 两条路径已在真机验证。<b>v1.1 beta</b> 另含 Windows PnP 通用电量回退的只读实验路径：本机没有第二只可验证鼠标，<b>尚未取得非 ATK 真机阳性结果</b>。这不是全品牌通用版，不夸大兼容范围。</p>
 </div></section>
 
 <section id="pricing"><div class="wrap">

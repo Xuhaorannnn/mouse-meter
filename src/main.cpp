@@ -34,6 +34,7 @@ static constexpr UINT_PTR ID_EXIT = 104;
 static constexpr UINT_PTR TIMER_LAYOUT = 3;
 static constexpr UINT_PTR TIMER_TIP = 4;
 static constexpr wchar_t kOverlayClass[] = L"MouseMeter.Bar.v1";
+static constexpr wchar_t kInfoClass[] = L"MouseMeter.Info.v1";
 
 enum LinkState : unsigned char {
     LINK_SEARCHING,
@@ -78,6 +79,8 @@ struct State {
     bool overlayPainted = false;
     bool overlayVisible = false;
     bool tipShown = false;
+    int tipAlpha = 0;
+    int tipX = 0, tipY = 0, tipW = 0, tipH = 0;
     int pillX = 0, pillY = 0, pillW = 0, pillH = 0;
     wchar_t tipText[768]{};
 } g;
@@ -752,60 +755,256 @@ static void PaintOverlay() {
     ReleaseDC(nullptr, screen);
 }
 
-static void UpdateOverlayTip() {
-    if (!g.overlay || !g.tip) return;
-    BuildTooltip(g.tipText, ARRAYSIZE(g.tipText));
-    TOOLINFOW ti{};
-    ti.cbSize = sizeof(ti);
-    ti.uFlags = TTF_IDISHWND;
-    ti.hwnd = g.overlay;
-    ti.uId = reinterpret_cast<UINT_PTR>(g.overlay);
-    ti.lpszText = g.tipText;
-    SendMessageW(g.tip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+// ---------------------------------------------------------------------------
+// V25 information card. The old tracked Win32 tooltip was repositioned after
+// activation and updated its text while visible, causing a visible flicker.
+// This small, click-through layered window is painted atomically. It fades in
+// and rises 4 logical px, reverses smoothly on re-hover, and updates its text
+// in place without resizing, relocating, or flicker.
+// ---------------------------------------------------------------------------
+static int TipDpi() {
+    UINT dpi = g.overlay ? GetDpiForWindow(g.overlay) : 0;
+    if (!dpi) dpi = GetDpiForSystem();
+    return int(dpi ? dpi : 96);
 }
 
-// The capsule is layered, topmost and never activated, so drive the native
-// tooltip explicitly instead of relying on hover auto-activation. It keeps the
-// standard Windows tooltip look and language; only its visibility is ours.
-static void HideOverlayTip() {
-    if (g.tip && g.tipShown) {
-        TOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
-        ti.uFlags = TTF_IDISHWND;
-        ti.hwnd = g.overlay;
-        ti.uId = reinterpret_cast<UINT_PTR>(g.overlay);
-        SendMessageW(g.tip, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
+// V27: fit the glass card to its actual text. Width used to be fixed at 246 px
+// for every state, leaving over half of the card empty for ordinary readings.
+static const wchar_t* TipUiFamily() {
+    static int cached = -1;
+    if (cached < 0) {
+        Gp::FontFamily probe(L"Microsoft YaHei UI");
+        cached = probe.GetLastStatus() == Gp::Ok ? 1 : 0;
     }
+    return cached ? L"Microsoft YaHei UI" : L"Segoe UI";
+}
+
+static float MeasureTipText(const wchar_t* text, int style, float px) {
+    if (!text || !*text) return 0.0f;
+    Gp::Bitmap scratch(1, 1, PixelFormat32bppPARGB);
+    Gp::Graphics gr(&scratch);
+    Gp::Font font(TipUiFamily(), px, style, Gp::UnitPixel);
+    Gp::RectF bounds{};
+    gr.MeasureString(text, -1, &font, Gp::PointF(0, 0), &bounds);
+    return bounds.Width;
+}
+
+static void EllipsizeTipText(wchar_t* text, size_t cap, int style, float px, float maxWidth) {
+    if (!text || !*text || MeasureTipText(text, style, px) <= maxWidth) return;
+    size_t n = wcslen(text);
+    while (n > 0) {
+        --n;
+        wchar_t tail[2]{};
+        // Replace the final visible code unit with an ellipsis, shrinking the
+        // candidate until it fits. Built-in short states never take this path.
+        if (n + 2 >= cap) continue;
+        text[n] = L'…';
+        text[n + 1] = 0;
+        if (MeasureTipText(text, style, px) <= maxWidth) return;
+    }
+}
+
+static void PositionOverlayTip() {
+    if (!g.overlay || !g.tip) return;
+    const int dpi = TipDpi();
+    g.tipH = MulDiv(68, dpi, 96);
+    const bool canMeasure = g.tipW <= 0 || g.tipAlpha <= 0;
+    if (canMeasure) {
+        // Keep vertical rhythm/typography identical to V26; only horizontal
+        // padding follows the measured text instead of a fixed 288u/230px card.
+        const float s = float(g.tipH) / 84.0f;
+        wchar_t line1[768]{};
+        const wchar_t* nl = wcschr(g.tipText, L'\n');
+        const size_t n1 = nl ? std::min<size_t>(size_t(nl - g.tipText), ARRAYSIZE(line1) - 1) : wcslen(g.tipText);
+        wmemcpy(line1, g.tipText, n1);
+        const float w1 = MeasureTipText(line1, Gp::FontStyleBold, 15.5f * s);
+        const float w2 = (nl && nl[1]) ? MeasureTipText(nl + 1, Gp::FontStyleRegular, 13.8f * s) : 0.0f;
+        const int maxW = MulDiv(246, dpi, 96);
+        const int minW = MulDiv(124, dpi, 96);
+        // 68 master px covers both shadow insets + text inset + right breathing
+        // room. 1 px guards integer rounding and ClearType overhang.
+        const int fitted = int(std::ceil(std::max(w1, w2) + 68.0f * s + 1.0f));
+        g.tipW = std::clamp(fitted, minW, maxW);
+    }
+    RECT wr{};
+    if (!GetWindowRect(g.overlay, &wr)) return;
+    int x = (wr.left + wr.right - g.tipW) / 2;
+    int y = wr.top - MulDiv(4, dpi, 96) - g.tipH;
+    const HMONITOR mon = MonitorFromWindow(g.overlay, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        x = std::clamp(x, int(mi.rcWork.left) + 4, std::max(int(mi.rcWork.left) + 4, int(mi.rcWork.right) - g.tipW - 4));
+        y = std::max(y, int(mi.rcWork.top) + 4);
+    }
+    g.tipX = x;
+    g.tipY = y;
+}
+
+static void PaintOverlayTip() {
+    if (!g.overlay || !g.tip || g.tipW <= 0 || g.tipH <= 0 || g.tipAlpha <= 0) return;
+    Gp::Bitmap surface(g.tipW, g.tipH, PixelFormat32bppPARGB);
+    Gp::Graphics gr(&surface);
+    gr.Clear(Gp::Color(0, 0, 0, 0));
+    gr.SetSmoothingMode(Gp::SmoothingModeAntiAlias);
+    gr.SetPixelOffsetMode(Gp::PixelOffsetModeHighQuality);
+    gr.SetCompositingQuality(Gp::CompositingQualityHighQuality);
+    gr.SetTextRenderingHint(Gp::TextRenderingHintAntiAliasGridFit);
+    // V27: typography and height stay at the V26 80% scale. Only the glass
+    // card's right edge moves with its measured text.
+    const float s = float(g.tipH) / 84.0f;
+    const float maxTextW = std::max(20.0f, float(g.tipW) - 68.0f * s);
+
+    // Floating dark-glass card, inset 10 units for a soft layered shadow.
+    const float cx = 10.0f * s, cy = 8.0f * s, cw = float(g.tipW) - 20.0f * s, ch = 66.0f * s;
+    for (int i = 7; i >= 1; --i) {
+        Gp::GraphicsPath halo;
+        RoundedPath(halo, cx - i * s, cy - i * s + 2.0f * s, cw + 2.0f * i * s, ch + 2.0f * i * s, 14.0f * s + i * s);
+        Gp::SolidBrush sh(Gp::Color(13, 0, 0, 0));
+        gr.FillPath(&sh, &halo);
+    }
+    Gp::GraphicsPath card;
+    RoundedPath(card, cx, cy, cw, ch, 14.0f * s);
+    Gp::LinearGradientBrush fill(Gp::PointF(0, cy), Gp::PointF(0, cy + ch),
+                                 Gp::Color(251, 37, 40, 48), Gp::Color(252, 20, 22, 28));
+    gr.FillPath(&fill, &card);
+    Gp::Pen border(Gp::Color(72, 255, 255, 255), 1.0f * s);
+    gr.DrawPath(&border, &card);
+    // Subtle top inner highlight.
+    Gp::Pen sheen(Gp::Color(26, 255, 255, 255), 1.0f * s);
+    gr.DrawLine(&sheen, cx + 18.0f * s, cy + 2.0f * s, cx + cw - 18.0f * s, cy + 2.0f * s);
+
+    // State-coloured LED beside the title.
+    uint32_t accentRgb = 0x9A9AA2;
+    if (g.link == LINK_CONNECTED && g.hasReading)
+        accentRgb = g.charging ? 0x30D158 : (g.percent <= 20 ? 0xFF453A : 0xF5F5F7);
+    Gp::SolidBrush led(Hex(accentRgb));
+    gr.FillEllipse(&led, cx + 17.0f * s, cy + 16.0f * s, 6.5f * s, 6.5f * s);
+
+    wchar_t line1[768]{};
+    const wchar_t* nl = wcschr(g.tipText, L'\n');
+    if (nl) {
+        const size_t len1 = std::min<size_t>(size_t(nl - g.tipText), ARRAYSIZE(line1) - 1);
+        wmemcpy(line1, g.tipText, len1);
+        line1[len1] = 0;
+    } else {
+        StringCchCopyW(line1, ARRAYSIZE(line1), g.tipText);
+    }
+    const bool two = nl && nl[1];
+    wchar_t line2[768]{};
+    if (two) StringCchCopyW(line2, ARRAYSIZE(line2), nl + 1);
+    const wchar_t* family = TipUiFamily();
+    EllipsizeTipText(line1, ARRAYSIZE(line1), Gp::FontStyleBold, 15.5f * s, maxTextW);
+    if (two) EllipsizeTipText(line2, ARRAYSIZE(line2), Gp::FontStyleRegular, 13.8f * s, maxTextW);
+    Gp::Font titleFont(family, 15.5f * s, Gp::FontStyleBold, Gp::UnitPixel);
+    Gp::SolidBrush titleInk(Gp::Color(255, 248, 248, 250));
+    const float textX = cx + 31.0f * s;
+    const float titleY = two ? cy + 10.5f * s : cy + 22.0f * s;
+    gr.DrawString(line1, -1, &titleFont, Gp::PointF(textX, titleY), &titleInk);
+    if (two) {
+        Gp::Font bodyFont(family, 13.8f * s, Gp::FontStyleRegular, Gp::UnitPixel);
+        Gp::SolidBrush bodyInk(Gp::Color(255, 199, 203, 212));
+        gr.DrawString(line2, -1, &bodyFont, Gp::PointF(textX, cy + 34.5f * s), &bodyInk);
+    }
+
+    // Apply the animation's global opacity to premultiplied RGBA.
+    if (g.tipAlpha < 255) {
+        Gp::Rect rr(0, 0, g.tipW, g.tipH);
+        Gp::BitmapData bd{};
+        if (surface.LockBits(&rr, Gp::ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Gp::Ok) {
+            for (int y = 0; y < g.tipH; ++y) {
+                BYTE* p = static_cast<BYTE*>(bd.Scan0) + ptrdiff_t(y) * bd.Stride;
+                for (int x = 0; x < g.tipW * 4; ++x)
+                    p[x] = BYTE((unsigned(p[x]) * unsigned(g.tipAlpha)) / 255u);
+            }
+            surface.UnlockBits(&bd);
+        }
+    }
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = g.tipW;
+    bi.bmiHeader.biHeight = -g.tipH;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!mem || !dib || !bits) {
+        if (dib) DeleteObject(dib);
+        if (mem) DeleteDC(mem);
+        if (screen) ReleaseDC(nullptr, screen);
+        return;
+    }
+    Gp::Rect r(0, 0, g.tipW, g.tipH);
+    Gp::BitmapData bd{};
+    if (surface.LockBits(&r, Gp::ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Gp::Ok) {
+        for (int y = 0; y < g.tipH; ++y)
+            memcpy(static_cast<BYTE*>(bits) + ptrdiff_t(y) * g.tipW * 4,
+                   static_cast<BYTE*>(bd.Scan0) + ptrdiff_t(y) * bd.Stride, g.tipW * 4);
+        surface.UnlockBits(&bd);
+        HGDIOBJ old = SelectObject(mem, dib);
+        const int dpi = TipDpi();
+        const int rise = MulDiv(4, dpi, 96);
+        const int slide = ((255 - g.tipAlpha) * rise + 127) / 255;
+        POINT dst{g.tipX, g.tipY + slide};
+        SIZE size{g.tipW, g.tipH};
+        POINT src{0, 0};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UpdateLayeredWindow(g.tip, nullptr, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA);
+        SelectObject(mem, old);
+    }
+    DeleteObject(dib);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    if (g.tipAlpha > 0 && !IsWindowVisible(g.tip)) ShowWindow(g.tip, SW_SHOWNOACTIVATE);
+}
+
+static void UpdateOverlayTip() {
+    if (!g.overlay || !g.tip) return;
+    wchar_t next[ARRAYSIZE(g.tipText)]{};
+    BuildTooltip(next, ARRAYSIZE(next));
+    if (wcscmp(next, g.tipText) == 0 && g.tipW > 0) return;
+    StringCchCopyW(g.tipText, ARRAYSIZE(g.tipText), next);
+    PositionOverlayTip();
+    if (g.tipAlpha > 0) PaintOverlayTip();
+}
+
+static void HideOverlayTip() {
+    if (!g.tip) return;
     g.tipShown = false;
+    if (g.tipAlpha <= 0) {
+        if (IsWindowVisible(g.tip)) ShowWindow(g.tip, SW_HIDE);
+        return;
+    }
+    SetTimer(g.hwnd, TIMER_TIP, 15, nullptr);
 }
 
 static void ShowOverlayTip() {
-    if (!g.overlay || !g.tip || g.tipShown) return;
-    RECT wr{}, tr{};
-    if (!GetWindowRect(g.overlay, &wr) || !g.overlayVisible) return;
-    TOOLINFOW ti{};
-    ti.cbSize = sizeof(ti);
-    ti.uFlags = TTF_IDISHWND;
-    ti.hwnd = g.overlay;
-    ti.uId = reinterpret_cast<UINT_PTR>(g.overlay);
-    ti.lpszText = g.tipText;
-    const int cx = (wr.left + wr.right) / 2;
-    // Activate once so the tooltip gets its measured size, then place its
-    // bottom edge a few pixels above the capsule and centred on it.
-    SendMessageW(g.tip, TTM_TRACKPOSITION, 0, MAKELPARAM(cx, wr.top - 8));
-    SendMessageW(g.tip, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
-    if (!GetWindowRect(g.tip, &tr)) { g.tipShown = false; return; }
-    const int tw = tr.right - tr.left, th = tr.bottom - tr.top;
-    int tx = cx - tw / 2;
-    int ty = wr.top - 8 - th;
-    HMONITOR mon = MonitorFromWindow(g.overlay, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{}; mi.cbSize = sizeof(mi);
-    if (mon && GetMonitorInfoW(mon, &mi)) {
-        tx = std::max<int>(mi.rcWork.left + 4, std::min<int>(tx, mi.rcWork.right - tw - 4));
-        ty = std::max<int>(mi.rcWork.top + 4, ty);
-    }
-    SendMessageW(g.tip, TTM_TRACKPOSITION, 0, MAKELPARAM(tx, ty));
+    if (!g.overlay || !g.tip || g.tipShown || !g.overlayVisible) return;
+    if (!g.tipText[0] || g.tipW <= 0) UpdateOverlayTip();
+    PositionOverlayTip();
     g.tipShown = true;
+    if (g.tipAlpha <= 0) g.tipAlpha = 24;
+    PaintOverlayTip();
+    SetTimer(g.hwnd, TIMER_TIP, 15, nullptr);
+}
+
+static void AnimateOverlayTip() {
+    if (!g.tip || !g.overlay) {
+        KillTimer(g.hwnd, TIMER_TIP);
+        return;
+    }
+    g.tipAlpha = g.tipShown ? std::min(255, g.tipAlpha + 34)
+                            : std::max(0, g.tipAlpha - 28);
+    if (g.tipAlpha <= 0) {
+        ShowWindow(g.tip, SW_HIDE);
+        KillTimer(g.hwnd, TIMER_TIP);
+        return;
+    }
+    PaintOverlayTip();
+    if (g.tipShown && g.tipAlpha >= 255) KillTimer(g.hwnd, TIMER_TIP);
 }
 
 static bool TaskBarVisibleForOverlay() {
@@ -948,15 +1147,6 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
-    case WM_TIMER:
-        if (wp == TIMER_TIP) {
-            KillTimer(hwnd, TIMER_TIP);
-            POINT pt{};
-            RECT wr{};
-            if (GetCursorPos(&pt) && GetWindowRect(hwnd, &wr) && PtInRect(&wr, pt)) ShowOverlayTip();
-            return 0;
-        }
-        return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_MOUSEMOVE:
         if (g.tip) {
             TRACKMOUSEEVENT tme{};
@@ -964,8 +1154,8 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             tme.dwFlags = TME_LEAVE;
             tme.hwndTrack = hwnd;
             TrackMouseEvent(&tme);
-            // Show immediately; the old 300 ms delay felt laggy. Only arm a
-            // timer fallback when the overlay is temporarily covered.
+            // Show immediately on entry; the smooth entrance is painted by
+            // our own layered card (no native Tooltip timing or reflow).
             if (!g.tipShown && g.tipText[0]) {
                 // A sleeping mouse wakes on movement. Its new reading should
                 // already be visible on the very first hover, not one poll later.
@@ -976,7 +1166,6 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_MOUSELEAVE:
-        KillTimer(hwnd, TIMER_TIP);
         HideOverlayTip();
         return 0;
     case WM_LBUTTONDOWN:
@@ -996,10 +1185,12 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     case WM_NCDESTROY: {
         if (g.overlay == hwnd) {
+            KillTimer(g.hwnd, TIMER_TIP);
             g.overlay = nullptr;
             g.tip = nullptr;
             g.overlayVisible = false;
             g.tipShown = false;
+            g.tipAlpha = 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -1020,24 +1211,22 @@ static bool CreateOverlay(HINSTANCE instance) {
                                 kOverlayClass, L"鼠量", WS_POPUP, 0, 0, 80, 28,
                                 nullptr, nullptr, instance, nullptr);
     if (!g.overlay) return false;
-    INITCOMMONCONTROLSEX icc{};
-    icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_WIN95_CLASSES;
-    InitCommonControlsEx(&icc);
-    g.tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
-                            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX | TTS_NOANIMATE | TTS_NOFADE, CW_USEDEFAULT, CW_USEDEFAULT,
-                            CW_USEDEFAULT, CW_USEDEFAULT, g.overlay, nullptr, instance, nullptr);
-    if (g.tip) {
-        SetWindowPos(g.tip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SendMessageW(g.tip, TTM_SETMAXTIPWIDTH, 0, 520);
-        TOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
-        ti.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE;
-        ti.hwnd = g.overlay;
-        ti.uId = reinterpret_cast<UINT_PTR>(g.overlay);
-        ti.lpszText = g.tipText;
-        SendMessageW(g.tip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
-    }
+    WNDCLASSEXW info{};
+    info.cbSize = sizeof(info);
+    info.lpfnWndProc = DefWindowProcW;
+    info.hInstance = instance;
+    info.lpszClassName = kInfoClass;
+    RegisterClassExW(&info);
+    g.tip = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+                                WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                            kInfoClass, L"鼠量详情", WS_POPUP, 0, 0, 246, 68,
+                            g.overlay, nullptr, instance, nullptr);
+    g.tipAlpha = 0;
+    g.tipShown = false;
+    g.tipW = 0;
+    g.tipH = 0;
+    g.tipText[0] = 0;
+    if (!g.tip) return false;
     return true;
 }
 
@@ -1047,6 +1236,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == TIMER_DEBOUNCE) { KillTimer(hwnd, TIMER_DEBOUNCE); PollNow(); }
         else if (wp == TIMER_POLL) PollNow();
         else if (wp == TIMER_LAYOUT) LayoutOverlay();
+        else if (wp == TIMER_TIP) AnimateOverlayTip();
         return 0;
     case WM_DEVICECHANGE:
         if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE || wp == DBT_DEVNODES_CHANGED)
