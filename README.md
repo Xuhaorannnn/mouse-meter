@@ -4,6 +4,8 @@
 
 **当前已安装版本：V24 beta（1.1.0-beta.1），仅 77,824 字节。**
 
+> **正在征集真实鼠标测试结果：** [你的鼠标能显示电量吗？](https://github.com/Xuhaorannnn/mouse-meter/issues/1)。目前仅 ATK 真机验证；其他品牌请先看兼容性边界，不夸大支持范围。
+
 ![状态展示](showcase.png)
 
 ## 外观与操作
