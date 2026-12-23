@@ -1,0 +1,6 @@
+/dist/
+/out/
+/work/
+*.pdb
+*.obj
+*.log

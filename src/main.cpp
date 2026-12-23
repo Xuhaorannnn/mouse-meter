@@ -1,0 +1,1222 @@
+// 鼠量 (MouseMeter) — a tiny taskbar battery indicator for ATK mice.
+// Native Win32 + GDI+: one fixed 32×16 layered taskbar child; no panel, no service.
+// Left click does nothing; hover shows details; right click has autostart/quit.
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#include <dbt.h>
+#include <setupapi.h>
+#include <devpkey.h>
+#include <hidsdi.h>
+#include <objidl.h>
+#include <gdiplus.h>
+#include <strsafe.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+
+namespace Gp = Gdiplus;
+
+static constexpr wchar_t kClass[] = L"MouseMeter.Tray.v1";
+static constexpr wchar_t kMutex[] = L"Local\\MouseMeter.SingleInstance.v1";
+static constexpr wchar_t kRunValue[] = L"MouseMeter";
+static constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static constexpr wchar_t kSettingsKey[] = L"Software\\MouseMeter";
+
+static constexpr UINT_PTR TIMER_POLL = 1;
+static constexpr UINT_PTR TIMER_DEBOUNCE = 2;
+static constexpr UINT_PTR ID_AUTOSTART = 102;
+static constexpr UINT_PTR ID_EXIT = 104;
+static constexpr UINT_PTR TIMER_LAYOUT = 3;
+static constexpr UINT_PTR TIMER_TIP = 4;
+static constexpr wchar_t kOverlayClass[] = L"MouseMeter.Bar.v1";
+
+enum LinkState : unsigned char {
+    LINK_SEARCHING,
+    LINK_NO_RECEIVER,
+    LINK_UNRESPONSIVE,
+    LINK_ASLEEP,
+    LINK_WAITING,
+    LINK_CONNECTED
+};
+
+struct State {
+    HWND hwnd = nullptr;
+    HINSTANCE instance = nullptr;
+    HANDLE receiver = nullptr;
+    HANDLE instanceMutex = nullptr;
+    HDEVNOTIFY hidNotify = nullptr;
+    UINT taskbarMsg = 0;
+
+    LinkState link = LINK_SEARCHING;
+    bool hasReading = false;
+    int percent = 0;
+    bool charging = false;
+    int millivolts = 0;
+    int anchorPercent = 0;   // last trustworthy reading while on battery
+    int anchorMv = 0;
+    bool chargeEstimated = false;
+    bool taskbarLight = true; // Windows taskbar theme decides Apple-style black/white glyph
+    bool pnpBattery = false;  // experimental universal fallback (no ATK handle)
+    wchar_t pnpName[160]{};   // Windows friendly name of the fallback mouse
+
+    ULONGLONG trayKey = 0;
+
+    // Only defined in the separate preview build (see build.ps1).
+    bool preview = false;
+    int previewWidth = 0;
+    int previewHeight = 0;
+
+    // A borderless layered child of Shell_TrayWnd, fixed immediately left of
+    // the notification area. One 32x16 surface is also the complete hit area.
+    HWND overlay = nullptr;
+    HWND tip = nullptr;
+    bool overlayPainted = false;
+    bool overlayVisible = false;
+    bool tipShown = false;
+    int pillX = 0, pillY = 0, pillW = 0, pillH = 0;
+    wchar_t tipText[768]{};
+} g;
+
+static ULONG_PTR gdiToken = 0;
+
+// The charger raises the voltage used by the mouse's own fuel gauge, so a
+// charging X1 Ultimate over-reports 95% and stays there until full. Keep the
+// last on-battery reading; while charging, advance an estimate from the rising
+// voltage and trust the hardware's 100% end-of-charge signal.
+static void SaveChargeAnchor() {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) return;
+    const DWORD p = DWORD(g.anchorPercent), mv = DWORD(g.anchorMv);
+    RegSetValueExW(key, L"AnchorPercent", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&p), sizeof(p));
+    RegSetValueExW(key, L"AnchorMillivolts", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&mv), sizeof(mv));
+    RegCloseKey(key);
+}
+static void LoadChargeAnchor() {
+    DWORD p = 0, mv = 0, cb = sizeof(DWORD), type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"AnchorPercent", RRF_RT_REG_DWORD, &type, &p, &cb) == ERROR_SUCCESS &&
+        p >= 1 && p <= 100) g.anchorPercent = int(p);
+    cb = sizeof(DWORD);
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, L"AnchorMillivolts", RRF_RT_REG_DWORD, &type, &mv, &cb) == ERROR_SUCCESS &&
+        mv >= 3000 && mv <= 4500) g.anchorMv = int(mv);
+}
+static void ApplyPowerReading(int rawPercent, int mv, bool wasCharging) {
+    g.millivolts = mv;
+    const int oldPercent = g.anchorPercent, oldMv = g.anchorMv;
+    if (!g.charging) {
+        g.percent = rawPercent;
+        if (g.anchorPercent != rawPercent || g.anchorMv == 0) {
+            g.anchorPercent = rawPercent;
+            g.anchorMv = mv;
+        }
+        g.chargeEstimated = false;
+    } else if (rawPercent >= 100) {
+        g.percent = 100;
+        g.anchorPercent = 100;
+        g.anchorMv = mv;
+        g.chargeEstimated = false;
+    } else if (g.anchorPercent >= 1 && g.anchorPercent < 100 && g.anchorMv >= 3000 && mv > g.anchorMv) {
+        const float t = std::clamp(float(mv - g.anchorMv) / float(4205 - g.anchorMv), 0.0f, 1.0f);
+        int estimate = g.anchorPercent + int((99 - g.anchorPercent) * t * t * t + 0.5f);
+        estimate = std::clamp(estimate, g.anchorPercent, 99);
+        g.percent = wasCharging ? std::max(g.percent, estimate) : estimate;
+        g.chargeEstimated = true;
+    } else {
+        g.percent = rawPercent;
+        g.chargeEstimated = false;
+    }
+    if (g.anchorPercent != oldPercent || g.anchorMv != oldMv) SaveChargeAnchor();
+}
+
+
+static bool ReadTaskbarLight() {
+    DWORD value = 1, size = sizeof(value), type = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"SystemUsesLightTheme", RRF_RT_REG_DWORD, &type, &value, &size) == ERROR_SUCCESS)
+        return value != 0;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Per-user autostart only. No administrator rights, no service, no installer daemon.
+// ---------------------------------------------------------------------------
+static bool QuoteExePath(wchar_t* out, size_t cap, DWORD* outLen = nullptr) {
+    wchar_t exe[2048];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
+    if (!n || n >= ARRAYSIZE(exe)) return false;
+    if (FAILED(StringCchPrintfW(out, cap, L"\"%s\"", exe))) return false;
+    if (outLen) *outLen = DWORD((wcslen(out) + 1) * sizeof(wchar_t));
+    return true;
+}
+static bool IsAutostartEnabled() {
+    wchar_t expected[2100];
+    if (!QuoteExePath(expected, ARRAYSIZE(expected))) return false;
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &h) != ERROR_SUCCESS) return false;
+    wchar_t value[2100]; DWORD cb = sizeof(value) - sizeof(wchar_t), type = 0;
+    const LONG r = RegQueryValueExW(h, kRunValue, nullptr, &type, reinterpret_cast<LPBYTE>(value), &cb);
+    RegCloseKey(h);
+    if (r != ERROR_SUCCESS || type != REG_SZ) return false;
+    value[(sizeof(value) / sizeof(wchar_t)) - 1] = 0;
+    return _wcsicmp(value, expected) == 0;
+}
+static bool SetAutostart(bool enable) {
+    if (enable) {
+        wchar_t value[2100]; DWORD cb = 0;
+        if (!QuoteExePath(value, ARRAYSIZE(value), &cb)) return false;
+        HKEY h = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &h, nullptr) != ERROR_SUCCESS)
+            return false;
+        const LONG r = RegSetValueExW(h, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(value), cb);
+        RegCloseKey(h);
+        return r == ERROR_SUCCESS;
+    }
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &h) != ERROR_SUCCESS) return false;
+    const LONG r = RegDeleteValueW(h, kRunValue);
+    RegCloseKey(h);
+    return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND;
+}
+static void ToggleAutostart() {
+    const bool now = IsAutostartEnabled();
+    if (!SetAutostart(!now))
+        MessageBoxW(g.hwnd, L"无法更新开机自启设置，请稍后重试。", L"鼠量", MB_OK | MB_ICONWARNING);
+}
+
+// ---------------------------------------------------------------------------
+// ATK 8K (CompX report 8) HID battery protocol.
+// Only two read-only commands are used: 0x03 status, 0x04 power.
+// ---------------------------------------------------------------------------
+static constexpr int kReportLen = 17;
+static constexpr BYTE kReportId = 0x08;
+static constexpr BYTE kCmdStatus = 0x03;
+static constexpr BYTE kCmdPower = 0x04;
+static constexpr DWORD kReplyTimeoutMs = 300;
+
+static bool IsSupportedAtk(UINT16 pid) {
+    // ATK 8K receivers plus the wired X1 Ultimate (PID 103D), all verified to
+    // expose the same CompX FF02:0002 collection and 17-byte report protocol.
+    // PID 103D returns the same power layout: [6]=percent, [7]=charging, [8:9]=mV.
+    return pid == 0x101B || pid == 0x103D || pid == 0x111A || pid == 0x11D9 || pid == 0x11FE;
+}
+static void CloseReceiver() {
+    if (g.receiver) { CloseHandle(g.receiver); g.receiver = nullptr; }
+}
+static HANDLE FindReceiver() {
+    GUID guid{};
+    HidD_GetHidGuid(&guid);
+    HDEVINFO set = SetupDiGetClassDevsW(&guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return nullptr;
+    HANDLE found = nullptr;
+    for (DWORD i = 0; found == nullptr; ++i) {
+        SP_DEVICE_INTERFACE_DATA did{};
+        did.cbSize = sizeof(did);
+        if (!SetupDiEnumDeviceInterfaces(set, nullptr, &guid, i, &did)) break;
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &did, nullptr, 0, &need, nullptr);
+        if (!need) continue;
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, need));
+        if (!detail) continue;
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (SetupDiGetDeviceInterfaceDetailW(set, &did, detail, need, nullptr, nullptr)) {
+            HANDLE h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_OVERLAPPED, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                HIDD_ATTRIBUTES attr{};
+                attr.Size = sizeof(attr);
+                bool ok = HidD_GetAttributes(h, &attr) && attr.VendorID == 0x373B && IsSupportedAtk(attr.ProductID);
+                if (ok) {
+                    PHIDP_PREPARSED_DATA pp = nullptr;
+                    HIDP_CAPS caps{};
+                    if (HidD_GetPreparsedData(h, &pp)) {
+                        ok = HidP_GetCaps(pp, &caps) == HIDP_STATUS_SUCCESS &&
+                             caps.UsagePage == 0xFF02 && caps.Usage == 0x0002 &&
+                             caps.InputReportByteLength >= kReportLen && caps.OutputReportByteLength >= kReportLen;
+                        HidD_FreePreparsedData(pp);
+                    } else ok = false;
+                }
+                if (ok) found = h; else CloseHandle(h);
+            }
+        }
+        HeapFree(GetProcessHeap(), 0, detail);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return found;
+}
+
+// ---------------------------------------------------------------------------
+// Experimental universal fallback (v1.1): the battery percentage Windows
+// itself exposes for some Bluetooth / HID mice. This is the community-known
+// DEVPKEY_Bluetooth_Battery property; it is undocumented by Microsoft and not
+// every vendor populates it. We only accept it on a device that looks like a
+// mouse (class Mouse or a friendly name containing mouse/鼠标/鼠標), validate
+// 0..100, and never mix its percentage with the ATK voltage/charging estimate.
+// It has no charging bit or voltage, so the tooltip says "系统电量 · 设备名".
+// ---------------------------------------------------------------------------
+static const DEVPROPKEY kPnpBatteryKey = {
+    {0x104ea319, 0x6ee2, 0x4701, {0xbd, 0x47, 0x8d, 0xdb, 0xf4, 0x25, 0xbb, 0xe5}}, 2};
+
+static bool GenericMouseName(const wchar_t* name, const wchar_t* cls) {
+    if (cls && _wcsicmp(cls, L"Mouse") == 0) return true;
+    if (!name) return false;
+    return wcsstr(name, L"mouse") || wcsstr(name, L"Mouse") || wcsstr(name, L"MOUSE") ||
+           wcsstr(name, L"鼠标") || wcsstr(name, L"鼠標");
+}
+
+static bool ReadPnpMouseBattery(int* outPercent, wchar_t* outName, size_t nameCap) {
+    HDEVINFO set = SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (set == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    int best = 101;
+    for (DWORD i = 0; i < 512; ++i) {
+        SP_DEVINFO_DATA did{};
+        did.cbSize = sizeof(did);
+        if (!SetupDiEnumDeviceInfo(set, i, &did)) break;
+        wchar_t name[260]{}, cls[64]{};
+        DWORD type = 0, bytes = 0;
+        const bool hasName = SetupDiGetDeviceRegistryPropertyW(set, &did, SPDRP_FRIENDLYNAME, &type,
+                               reinterpret_cast<PBYTE>(name), sizeof(name) - sizeof(wchar_t), &bytes) != FALSE;
+        bytes = 0;
+        const bool hasClass = SetupDiGetDeviceRegistryPropertyW(set, &did, SPDRP_CLASS, &type,
+                               reinterpret_cast<PBYTE>(cls), sizeof(cls) - sizeof(wchar_t), &bytes) != FALSE;
+        if ((!hasName && !hasClass) || !GenericMouseName(hasName ? name : nullptr, hasClass ? cls : nullptr)) continue;
+        DEVPROPTYPE propType = 0;
+        BYTE data[64]{};
+        DWORD need = 0;
+        if (!SetupDiGetDevicePropertyW(set, &did, &kPnpBatteryKey, &propType, data, sizeof(data), &need, 0)) continue;
+        int value = -1;
+        if (propType == DEVPROP_TYPE_BYTE && need >= 1) value = data[0];
+        else if (propType == DEVPROP_TYPE_UINT16 && need >= 2) value = *reinterpret_cast<const WORD*>(data);
+        else if (propType == DEVPROP_TYPE_UINT32 && need >= 4) value = int(*reinterpret_cast<const DWORD*>(data));
+        if (value < 0 || value > 100 || value >= best) continue;
+        best = value;
+        found = true;
+        if (outName && nameCap) {
+            if (name[0]) StringCchCopyW(outName, nameCap, name);
+            else StringCchCopyW(outName, nameCap, L"Windows 通用鼠标电量");
+        }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    if (!found) return false;
+    *outPercent = best;
+    return true;
+}
+
+static void MakeRequest(BYTE* out, BYTE cmd) {
+    ZeroMemory(out, kReportLen);
+    out[0] = kReportId; out[1] = cmd;
+    BYTE sum = 0;
+    for (int i = 0; i < kReportLen - 1; ++i) sum += out[i];
+    out[kReportLen - 1] = BYTE(0x55 - sum);
+}
+static bool ValidReply(const BYTE* b, BYTE cmd) {
+    if (b[0] != kReportId || b[1] != cmd) return false;
+    BYTE sum = 0;
+    for (int i = 0; i < kReportLen; ++i) sum += b[i];
+    return sum == 0x55;
+}
+static bool Exchange(HANDLE h, BYTE cmd, BYTE* response) {
+    BYTE req[kReportLen];
+    MakeRequest(req, cmd);
+    HidD_FlushQueue(h);
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return false;
+    bool ok = false;
+    DWORD n = 0;
+    BOOL wr = WriteFile(h, req, kReportLen, &n, &ov);
+    if (!wr && GetLastError() == ERROR_IO_PENDING) {
+        if (WaitForSingleObject(ov.hEvent, kReplyTimeoutMs) == WAIT_OBJECT_0) {
+            DWORD got = 0;
+            if (GetOverlappedResult(h, &ov, &got, TRUE) && got == kReportLen) { wr = TRUE; n = got; }
+        } else {
+            CancelIoEx(h, &ov);
+            DWORD got = 0; GetOverlappedResult(h, &ov, &got, TRUE);
+        }
+    }
+    if (!wr || n != kReportLen) { CloseHandle(ov.hEvent); return false; }
+    const ULONGLONG deadline = GetTickCount64() + kReplyTimeoutMs;
+    for (;;) {
+        ResetEvent(ov.hEvent);
+        n = 0;
+        BOOL rd = ReadFile(h, response, kReportLen, &n, &ov);
+        if (!rd && GetLastError() == ERROR_IO_PENDING) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
+                CancelIoEx(h, &ov);
+                DWORD got = 0; GetOverlappedResult(h, &ov, &got, TRUE);
+                break;
+            }
+            if (WaitForSingleObject(ov.hEvent, DWORD(deadline - now)) != WAIT_OBJECT_0) {
+                CancelIoEx(h, &ov);
+                DWORD got = 0; GetOverlappedResult(h, &ov, &got, TRUE);
+                break;
+            }
+            DWORD got = 0;
+            if (!GetOverlappedResult(h, &ov, &got, TRUE)) break;
+            n = got;
+            rd = TRUE;
+        }
+        if (!rd) break;
+        if (n == kReportLen && ValidReply(response, cmd)) { ok = true; break; }
+        if (n == 0) break;
+    }
+    CloseHandle(ov.hEvent);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Polling: event-driven rescan; slow cadence when the mouse sleeps.
+// There is no background thread; one-shot timers run on the tray message loop.
+// ---------------------------------------------------------------------------
+static void SchedulePoll(UINT ms) {
+    if (g.hwnd) SetTimer(g.hwnd, TIMER_POLL, ms, nullptr);
+}
+static void UpdateTray(bool force = false);
+static void PollNow() {
+    if (g.preview) return;
+    if (!g.receiver) {
+        g.receiver = FindReceiver();
+        if (!g.receiver) {
+            int percent = 0;
+            wchar_t name[160]{};
+            if (ReadPnpMouseBattery(&percent, name, ARRAYSIZE(name))) {
+                g.pnpBattery = true;
+                g.percent = percent;
+                g.charging = false;
+                g.chargeEstimated = false;
+                g.millivolts = 0;
+                g.hasReading = true;
+                g.link = LINK_CONNECTED;
+                StringCchCopyW(g.pnpName, ARRAYSIZE(g.pnpName), name);
+                UpdateTray();
+                SchedulePoll(15000);
+                return;
+            }
+            g.pnpBattery = false;
+            g.pnpName[0] = 0;
+            g.link = LINK_NO_RECEIVER;
+            UpdateTray(); SchedulePoll(3000);
+            return;
+        }
+    }
+    BYTE response[kReportLen]{};
+    if (!Exchange(g.receiver, kCmdStatus, response)) {
+        CloseReceiver(); g.link = LINK_UNRESPONSIVE;
+        UpdateTray(); SchedulePoll(1500);
+        return;
+    }
+    if (response[6] == 1) {
+        const bool power = Exchange(g.receiver, kCmdPower, response);
+        if (power && ValidReply(response, kCmdPower) && response[6] <= 100 && response[7] <= 1) {
+            const bool wasCharging = g.charging;
+            g.pnpBattery = false;
+            g.pnpName[0] = 0;
+            g.charging = response[7] == 1;
+            ApplyPowerReading(response[6], (int(response[8]) << 8) | response[9], wasCharging);
+            g.hasReading = true;
+            g.link = LINK_CONNECTED;
+            // Charging percentage advances visibly; poll it every second.
+            UpdateTray(); SchedulePoll(g.charging ? 1000 : 3000);
+            return;
+        }
+        g.link = LINK_WAITING;
+        UpdateTray(); SchedulePoll(1000);
+        return;
+    }
+    if (response[6] == 0) {
+        g.link = LINK_ASLEEP;
+        g.pnpBattery = false;
+        g.charging = false;
+        // A sleeping mouse can wait a little longer between idle probes.
+        // Entering the widget still calls PollNow immediately on hover.
+        UpdateTray(); SchedulePoll(5000);
+        return;
+    }
+    CloseReceiver(); g.link = LINK_UNRESPONSIVE;
+    UpdateTray(); SchedulePoll(1500);
+}
+
+static Gp::Color Hex(uint32_t rgb, BYTE alpha = 255) {
+    return Gp::Color(alpha, BYTE(rgb >> 16), BYTE(rgb >> 8), BYTE(rgb));
+}
+
+static void RoundedPath(Gp::GraphicsPath& path, float x, float y, float w, float h, float r) {
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    const float d = r * 2;
+    path.AddArc(x, y, d, d, 180, 90);
+    path.AddArc(x + w - d, y, d, d, 270, 90);
+    path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+    path.AddArc(x, y + h - d, d, d, 90, 90);
+    path.CloseFigure();
+}
+
+static void FillRoundGradient(Gp::Graphics& gr, float x, float y, float w, float h, float r,
+                              uint32_t topRgb, uint32_t bottomRgb, BYTE alpha = 255) {
+    Gp::GraphicsPath p;
+    RoundedPath(p, x, y, w, h, r);
+    Gp::LinearGradientBrush brush(Gp::PointF(0, y), Gp::PointF(0, y + h),
+                                  Hex(topRgb, alpha), Hex(bottomRgb, alpha));
+    gr.FillPath(&brush, &p);
+}
+
+static constexpr wchar_t kDigitFamily[] = L"Arial Rounded MT Bold";
+static int TrayDigitStyle() {
+    // The family itself is already a rounded bold face; GDI+ reports Regular
+    // for it. Keep a fallback in case that font is absent on another machine.
+    static int style = -1;
+    if (style < 0) {
+        Gp::FontFamily family(kDigitFamily);
+        if (family.GetLastStatus() == Gp::Ok && family.IsStyleAvailable(Gp::FontStyleRegular) != FALSE)
+            style = Gp::FontStyleRegular;
+        else
+            style = Gp::FontStyleBold;
+    }
+    return style;
+}
+
+static Gp::RectF InkBounds(const wchar_t* text, const wchar_t* familyName, int style, float px) {
+    Gp::FontFamily family(familyName);
+    Gp::GraphicsPath path;
+    Gp::StringFormat fmt(Gp::StringFormat::GenericTypographic());
+    path.AddString(text, -1, &family, style, px, Gp::PointF(0, 0), &fmt);
+    Gp::RectF b{};
+    if (path.GetPointCount() > 0) path.GetBounds(&b);
+    return b;
+}
+
+static void DrawInk(Gp::Graphics& gr, const wchar_t* text, const wchar_t* familyName,
+                    int style, float px, const Gp::Color& col, float x, float y) {
+    Gp::FontFamily family(familyName);
+    Gp::GraphicsPath path;
+    Gp::StringFormat fmt(Gp::StringFormat::GenericTypographic());
+    path.AddString(text, -1, &family, style, px, Gp::PointF(0, 0), &fmt);
+    Gp::RectF b{};
+    if (path.GetPointCount() == 0) return;
+    path.GetBounds(&b);
+    Gp::Matrix mat(1, 0, 0, 1, x - b.X, y - b.Y);
+    path.Transform(&mat);
+    Gp::SolidBrush ink(col);
+    gr.FillPath(&ink, &path);
+}
+
+// ---------------------------------------------------------------------------
+// V14: the actual iPhone status-bar percentage battery.
+// It is a solid rounded fill with contrasting digits and a little terminal,
+// not an empty gauge: >20% is one solid capsule, charging is solid green with
+// digits + bolt, and only <=20% shows a red fifth against a translucent rest.
+// Light/dark status bars invert the neutral foreground, just like iOS.
+// ---------------------------------------------------------------------------
+static bool RenderIOSBattery(Gp::Bitmap& target, int width, int height) {
+    const int ss = 8;
+    const int canvasW = width * ss, canvasH = height * ss;
+    if (canvasW <= 0 || canvasH <= 0) return false;
+    Gp::Bitmap large(canvasW, canvasH, PixelFormat32bppPARGB);
+    Gp::Graphics gr(&large);
+    gr.SetSmoothingMode(Gp::SmoothingModeAntiAlias);
+    gr.SetPixelOffsetMode(Gp::PixelOffsetModeHighQuality);
+    gr.SetCompositingQuality(Gp::CompositingQualityHighQuality);
+    gr.Clear(Gp::Color(0, 0, 0, 0));
+
+    // Scale from the width so the 32-unit design grid is identical at every
+    // output size. A 32x16 taskbar widget centres that grid vertically.
+    const float u = float(canvasW) / 32.0f;
+    auto X = [&](float v) { return (float(canvasW) - 32.0f * u) * 0.5f + v * u; };
+    auto Y = [&](float v) { return (float(canvasH) - 32.0f * u) * 0.5f + v * u; };
+    const bool live = g.link == LINK_CONNECTED && g.hasReading;
+    const bool charging = live && g.charging;
+    const bool low = live && !charging && g.percent <= 20;
+    const bool light = g.taskbarLight;
+
+    // iOS solid-capsule treatment, with its visible box calibrated to the
+    // Windows tray battery glyph: about 21.8 x 12.6 px instead of the too-flat
+    // 1.85:1 drafts. Same one-slot footprint (32 px), a little more presence.
+    const float bx = 5.15f, by = 9.70f, bw = 19.0f, bh = 12.6f, br = 4.2f;
+    const float tx = bx + bw + 0.65f, tw = 2.1f, th = 6.0f, tr = 1.05f;
+    // The terminal must be centred on the body's horizontal axis. It is a
+    // smaller echo of the capsule, exactly like the iOS battery, not an off-
+    // centre bump.
+    const float ty = by + (bh - th) * 0.5f;
+
+    Gp::GraphicsPath body, terminal;
+    RoundedPath(body, X(bx), Y(by), bw * u, bh * u, br * u);
+    RoundedPath(terminal, X(tx), Y(ty), tw * u, th * u, tr * u);
+
+    Gp::Color neutral = light ? Hex(0x1D1D1F) : Hex(0xF7F7FA);
+    Gp::Color digit = neutral;
+    Gp::Color bodyCol = neutral, termCol = neutral;
+    if (!live) {
+        // Not a reading: muted neutral grey; never pretend it is a real level.
+        bodyCol = Hex(0x636366, 230); termCol = Hex(0x7C7C82, 230); digit = Hex(0xE5E5EA);
+    } else if (charging) {
+        // iOS charging: full Apple green battery, white percentage + bolt.
+        bodyCol = termCol = Hex(0x2FC557);
+        digit = Hex(0xFFFFFF);
+    } else if (low) {
+        // iOS <=20%: a red fifth on the left, translucent remainder, white digits.
+        if (light) { bodyCol = Hex(0x1D1D1F, 158); termCol = Hex(0x1D1D1F, 185); }
+        else { bodyCol = Hex(0xF7F7FA, 92); termCol = Hex(0xF7F7FA, 125); }
+        digit = Hex(0xFFFFFF);
+    } else {
+        // iOS normal: a single solid capsule. Inverse (black) digits on a white
+        // battery in dark appearance; white digits on a dark battery in light.
+        digit = light ? Hex(0xFFFFFF) : Hex(0x111113);
+    }
+
+    // Solid translucent body first.
+    {
+        Gp::SolidBrush b(bodyCol);
+        gr.FillPath(&b, &body);
+        if (!low) gr.FillPath(&b, &terminal);
+        else {
+            Gp::SolidBrush t(termCol);
+            gr.FillPath(&t, &terminal);
+        }
+    }
+    // Low charge: the red fifth sits OVER the translucent body, clipped by the
+    // rounded left cap. This keeps the warning red vivid, like iOS.
+    if (low) {
+        const Gp::GraphicsState saved = gr.Save();
+        gr.SetClip(&body);
+        Gp::LinearGradientBrush redBrush(Gp::PointF(0, Y(by)), Gp::PointF(0, Y(by + bh)),
+                                         Hex(0xFF5045), Hex(0xFF2D20));
+        gr.FillRectangle(&redBrush, X(bx), Y(by), bw * 0.20f * u, bh * u);
+        gr.Restore(saved);
+    }
+
+    if (g.hasReading) {
+        wchar_t digits[8]{};
+        StringCchPrintfW(digits, ARRAYSIZE(digits), L"%d", std::clamp(g.percent, 0, 100));
+        const int style = TrayDigitStyle();
+        Gp::FontFamily probe(kDigitFamily);
+        const wchar_t* family = (probe.GetLastStatus() == Gp::Ok) ? kDigitFamily : L"Segoe UI";
+        const Gp::RectF unit = InkBounds(digits, family, style, 100.0f);
+        if (unit.Width > 0 && unit.Height > 0) {
+            const float maxTextH = bh * 0.60f * u;
+            float fontPx = 100.0f * maxTextH / unit.Height;
+            float boltW = 0.0f, boltH = 0.0f, gap = 0.0f;
+            if (charging) {
+                gap = 0.42f * u; boltW = 3.15f * u; boltH = 5.95f * u;
+                const float avail = (bw - 4.2f) * u - boltW - gap;
+                fontPx = std::min(fontPx, 100.0f * avail / unit.Width);
+            } else if (g.percent >= 100) {
+                // 100 is the only 3-digit value: gently tighten so all three fit.
+                fontPx = std::min(fontPx, 100.0f * (bw - 4.8f) * u / unit.Width);
+            }
+            const Gp::RectF bounds = InkBounds(digits, family, style, fontPx);
+            const float groupW = bounds.Width + gap + boltW;
+            const float gx = X(bx) + (bw * u - groupW) * 0.5f;
+            const float gy = Y(by) + (bh * u - bounds.Height) * 0.5f;
+            DrawInk(gr, digits, family, style, fontPx, digit, gx, gy);
+            if (charging) {
+                const float sx = gx + bounds.Width + gap;
+                const float sy = Y(by) + (bh * u - boltH) * 0.5f;
+                Gp::PointF bolt[6] = {
+                    {sx + boltW * 0.62f, sy},
+                    {sx + boltW * 0.02f, sy + boltH * 0.57f},
+                    {sx + boltW * 0.40f, sy + boltH * 0.57f},
+                    {sx + boltW * 0.30f, sy + boltH},
+                    {sx + boltW, sy + boltH * 0.38f},
+                    {sx + boltW * 0.60f, sy + boltH * 0.38f},
+                };
+                Gp::SolidBrush whiteBolt(Hex(0xFFFFFF));
+                gr.FillPolygon(&whiteBolt, bolt, 6);
+            }
+        }
+    } else {
+        const float dashW = 2.4f * u, dashH = 1.05f * u, gap = 0.95f * u;
+        const float left = X(bx) + (bw * u - (dashW * 2 + gap)) * 0.5f;
+        const float top = Y(by) + (bh * u - dashH) * 0.5f;
+        FillRoundGradient(gr, left, top, dashW, dashH, dashH * 0.5f, 0xE5E5EA, 0xE5E5EA);
+        FillRoundGradient(gr, left + dashW + gap, top, dashW, dashH, dashH * 0.5f, 0xE5E5EA, 0xE5E5EA);
+    }
+
+    Gp::Graphics out(&target);
+    out.SetInterpolationMode(Gp::InterpolationModeHighQualityBicubic);
+    out.SetPixelOffsetMode(Gp::PixelOffsetModeHighQuality);
+    out.SetCompositingMode(Gp::CompositingModeSourceCopy);
+    out.SetCompositingQuality(Gp::CompositingQualityHighQuality);
+    out.Clear(Gp::Color(0, 0, 0, 0));
+    out.DrawImage(&large, Gp::RectF(0, 0, float(width), float(height)));
+    return target.GetLastStatus() == Gp::Ok;
+}
+
+static void BuildTooltip(wchar_t* tip, size_t cap) {
+    const unsigned v = unsigned(g.millivolts);
+    switch (g.link) {
+    case LINK_CONNECTED:
+        if (g.hasReading) {
+            if (g.pnpBattery)
+                StringCchPrintfW(tip, cap, L"鼠量 · %d%%\n系统电量 · %ls", g.percent,
+                                 g.pnpName[0] ? g.pnpName : L"Windows 鼠标");
+            else if (g.charging)
+                StringCchPrintfW(tip, cap, g.chargeEstimated ? L"鼠量 · 约%d%%（充电估算）\n正在充电 · %u.%02u V"
+                                                           : L"鼠量 · %d%%\n正在充电 · %u.%02u V",
+                                 g.percent, v / 1000, (v % 1000) / 10);
+            else if (g.percent <= 20)
+                StringCchPrintfW(tip, cap, L"鼠量 · %d%%\n建议充电 · %u.%02u V", g.percent, v / 1000, (v % 1000) / 10);
+            else
+                StringCchPrintfW(tip, cap, L"鼠量 · %d%%\n电池供电 · %u.%02u V", g.percent, v / 1000, (v % 1000) / 10);
+        } else StringCchCopyW(tip, cap, L"鼠量 · 正在读取鼠标电量…");
+        break;
+    case LINK_WAITING: StringCchCopyW(tip, cap, L"鼠量 · 已连接\n正在读取电量…"); break;
+    case LINK_ASLEEP:
+        if (g.hasReading) StringCchPrintfW(tip, cap, L"鼠量 · %d%%（上次读数）\n鼠标休眠，唤醒后自动更新", g.percent);
+        else StringCchCopyW(tip, cap, L"鼠量 · 鼠标已休眠\n请唤醒鼠标");
+        break;
+    case LINK_NO_RECEIVER: StringCchCopyW(tip, cap, L"鼠量 · 未检测到鼠标电量\nATK 即插即用；其他型号逐步适配"); break;
+    case LINK_UNRESPONSIVE: StringCchCopyW(tip, cap, L"鼠量 · 接收器暂时无响应\n稍后会自动重试"); break;
+    default: StringCchCopyW(tip, cap, L"鼠量 · 正在查找鼠标接收器…"); break;
+    }
+}
+static ULONGLONG TrayKey() {
+    return ULONGLONG(g.link) | (ULONGLONG(g.hasReading) << 4) | (ULONGLONG(g.charging) << 5) |
+           (ULONGLONG(g.percent) << 8);
+}
+
+// ---------------------------------------------------------------------------
+// Wide taskbar capsule. The notification icon slot is fixed at 16x16 on
+// Windows 11; this larger horizontal battery lives in the taskbar's free
+// space just left of the tray, uses per-pixel alpha and never takes focus.
+// ---------------------------------------------------------------------------
+static void PaintOverlay();
+static void UpdateOverlayTip();
+static bool LayoutOverlay();
+
+static void UpdateTray(bool force) {
+    if (!g.overlay) return;
+    const ULONGLONG key = TrayKey();
+    if (!force && g.overlayPainted && key == g.trayKey) return;
+    if (g.overlayVisible && g.pillW > 0 && g.pillH > 0) {
+        PaintOverlay();
+        g.overlayPainted = true;
+        g.trayKey = key;
+    }
+    UpdateOverlayTip();
+}
+
+static void PaintOverlay() {
+    if (!g.overlay || g.pillW <= 0 || g.pillH <= 0) return;
+    Gp::Bitmap surface(g.pillW, g.pillH, PixelFormat32bppPARGB);
+    if (!RenderIOSBattery(surface, g.pillW, g.pillH)) return;
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = g.pillW;
+    bi.bmiHeader.biHeight = -g.pillH;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!mem || !dib || !bits) {
+        if (dib) DeleteObject(dib);
+        if (mem) DeleteDC(mem);
+        if (screen) ReleaseDC(nullptr, screen);
+        return;
+    }
+    Gp::Rect r(0, 0, g.pillW, g.pillH);
+    Gp::BitmapData bd{};
+    if (surface.LockBits(&r, Gp::ImageLockModeRead, PixelFormat32bppPARGB, &bd) == Gp::Ok) {
+        for (int row = 0; row < g.pillH; ++row)
+            memcpy(static_cast<BYTE*>(bits) + row * g.pillW * 4,
+                   static_cast<BYTE*>(bd.Scan0) + row * bd.Stride, g.pillW * 4);
+        surface.UnlockBits(&bd);
+        HGDIOBJ old = SelectObject(mem, dib);
+        POINT dst{g.pillX, g.pillY};
+        SIZE size{g.pillW, g.pillH};
+        POINT src{0, 0};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        const bool embedded = (GetWindowLongPtrW(g.overlay, GWL_STYLE) & WS_CHILD) != 0;
+        const BOOL ok = UpdateLayeredWindow(g.overlay, nullptr, embedded ? nullptr : &dst, &size, mem, &src, 0, &blend, ULW_ALPHA);
+        SelectObject(mem, old);
+        if (ok && !g.overlayVisible) {
+            ShowWindow(g.overlay, SW_SHOWNOACTIVATE);
+            g.overlayVisible = true;
+            if (!embedded)
+                SetWindowPos(g.overlay, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+    DeleteObject(dib);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+}
+
+static void UpdateOverlayTip() {
+    if (!g.overlay || !g.tip) return;
+    BuildTooltip(g.tipText, ARRAYSIZE(g.tipText));
+    TOOLINFOW ti{};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_IDISHWND;
+    ti.hwnd = g.overlay;
+    ti.uId = reinterpret_cast<UINT_PTR>(g.overlay);
+    ti.lpszText = g.tipText;
+    SendMessageW(g.tip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+// The capsule is layered, topmost and never activated, so drive the native
+// tooltip explicitly instead of relying on hover auto-activation. It keeps the
+// standard Windows tooltip look and language; only its visibility is ours.
+static void HideOverlayTip() {
+    if (g.tip && g.tipShown) {
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_IDISHWND;
+        ti.hwnd = g.overlay;
+        ti.uId = reinterpret_cast<UINT_PTR>(g.overlay);
+        SendMessageW(g.tip, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
+    }
+    g.tipShown = false;
+}
+
+static void ShowOverlayTip() {
+    if (!g.overlay || !g.tip || g.tipShown) return;
+    RECT wr{}, tr{};
+    if (!GetWindowRect(g.overlay, &wr) || !g.overlayVisible) return;
+    TOOLINFOW ti{};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_IDISHWND;
+    ti.hwnd = g.overlay;
+    ti.uId = reinterpret_cast<UINT_PTR>(g.overlay);
+    ti.lpszText = g.tipText;
+    const int cx = (wr.left + wr.right) / 2;
+    // Activate once so the tooltip gets its measured size, then place its
+    // bottom edge a few pixels above the capsule and centred on it.
+    SendMessageW(g.tip, TTM_TRACKPOSITION, 0, MAKELPARAM(cx, wr.top - 8));
+    SendMessageW(g.tip, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
+    if (!GetWindowRect(g.tip, &tr)) { g.tipShown = false; return; }
+    const int tw = tr.right - tr.left, th = tr.bottom - tr.top;
+    int tx = cx - tw / 2;
+    int ty = wr.top - 8 - th;
+    HMONITOR mon = MonitorFromWindow(g.overlay, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{}; mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        tx = std::max<int>(mi.rcWork.left + 4, std::min<int>(tx, mi.rcWork.right - tw - 4));
+        ty = std::max<int>(mi.rcWork.top + 4, ty);
+    }
+    SendMessageW(g.tip, TTM_TRACKPOSITION, 0, MAKELPARAM(tx, ty));
+    g.tipShown = true;
+}
+
+static bool TaskBarVisibleForOverlay() {
+    QUERY_USER_NOTIFICATION_STATE qs = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (SUCCEEDED(SHQueryUserNotificationState(&qs))) {
+        // QUNS_BUSY (2) is also reported when a foreground app is busy; the
+        // taskbar itself is still visible, so only back off for real
+        // full-screen/presentation/absence states.
+        if (qs == QUNS_NOT_PRESENT || qs == QUNS_RUNNING_D3D_FULL_SCREEN || qs == QUNS_PRESENTATION_MODE)
+            return false;
+    }
+    return true;
+}
+
+static void ClearOverlayPosition() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kSettingsKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        RegDeleteValueW(key, L"OverlayX");
+        RegCloseKey(key);
+    }
+}
+
+// V20: make the widget a real child of the Windows taskbar itself rather than
+// a topmost window floating above it. Explorer now paints it as part of the
+// taskbar, so opening/closing the tray flyout no longer leaves a hole or makes
+// the badge flicker.
+static bool EnsureOverlayEmbedded(HWND tray) {
+    if (!g.overlay || !tray) return false;
+    if (g.preview) return true;
+    if ((GetWindowLongPtrW(g.overlay, GWL_STYLE) & WS_CHILD) && GetParent(g.overlay) == tray) return true;
+    if (g.overlayVisible) { ShowWindow(g.overlay, SW_HIDE); g.overlayVisible = false; }
+    g.tipShown = false;
+    LONG_PTR style = GetWindowLongPtrW(g.overlay, GWL_STYLE);
+    style = (style & ~WS_POPUP) | WS_CHILD;
+    SetWindowLongPtrW(g.overlay, GWL_STYLE, style);
+    LONG_PTR ex = GetWindowLongPtrW(g.overlay, GWL_EXSTYLE);
+    ex &= ~WS_EX_TOPMOST;
+    SetWindowLongPtrW(g.overlay, GWL_EXSTYLE, ex);
+    if (!SetParent(g.overlay, tray)) return false;
+    // Changing parentage through SetParent needs a frame refresh to make the
+    // new child style effective on some Windows builds.
+    SetWindowPos(g.overlay, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    g.overlayPainted = false;
+    return true;
+}
+
+static bool LayoutOverlay() {
+    if (!g.overlay) return false;
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    HWND notify = tray ? FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr) : nullptr;
+    RECT tr{}, nr{};
+    if (!tray || !notify || !GetWindowRect(tray, &tr) || !GetWindowRect(notify, &nr)) {
+        if (g.overlayVisible) { ShowWindow(g.overlay, SW_HIDE); g.overlayVisible = false; }
+        return false;
+    }
+    if (!EnsureOverlayEmbedded(tray)) {
+        if (g.overlayVisible) { ShowWindow(g.overlay, SW_HIDE); g.overlayVisible = false; }
+        return false;
+    }
+    const int taskbarH = int(tr.bottom - tr.top);
+    UINT dpi = GetDpiForWindow(tray);
+    if (!dpi) dpi = GetDpiForSystem();
+    if (!dpi) dpi = 96;
+    // Fixed 1 x 2 widget: 32 x 16 logical px at 100% DPI, drawn only by us.
+    int pillW = MulDiv(32, int(dpi), 96);
+    int pillH = MulDiv(16, int(dpi), 96);
+#ifdef PREVIEW_STATES
+    if (g.preview && g.previewWidth > 0) pillW = g.previewWidth;
+    if (g.preview && g.previewHeight > 0) pillH = g.previewHeight;
+#endif
+    // Put the badge immediately left of the tray, with a small breathing gap.
+    if (tr.bottom - tr.top > tr.right - tr.left || taskbarH < pillH) {
+        if (g.overlayVisible) { ShowWindow(g.overlay, SW_HIDE); g.overlayVisible = false; }
+        return false;
+    }
+    const int margin = MulDiv(2, int(dpi), 96);
+    const int gap = MulDiv(10, int(dpi), 96);
+    const int defaultX = int(nr.left) - margin - pillW;
+    HWND rebar = FindWindowExW(tray, nullptr, L"ReBarWindow32", nullptr);
+    RECT rb{};
+    const bool haveRebar = rebar && GetWindowRect(rebar, &rb);
+    const int x = defaultX;
+    if (haveRebar && x < rb.right + gap) {
+        if (g.overlayVisible) { ShowWindow(g.overlay, SW_HIDE); g.overlayVisible = false; }
+        return false;
+    }
+    int y = int(tr.top) + (taskbarH - pillH) / 2;
+    if (!TaskBarVisibleForOverlay()) {
+        if (g.overlayVisible) { ShowWindow(g.overlay, SW_HIDE); g.overlayVisible = false; }
+        return true;
+    }
+    RECT actual{};
+    const bool actualOk = GetWindowRect(g.overlay, &actual) != FALSE;
+    if (g.overlayVisible && actualOk && actual.left == x && actual.top == y &&
+        actual.right - actual.left == pillW && actual.bottom - actual.top == pillH) return true;
+    HideOverlayTip();
+    g.pillX = x; g.pillY = y; g.pillW = pillW; g.pillH = pillH;
+    POINT childPos{x, y};
+    const bool embedded = (GetWindowLongPtrW(g.overlay, GWL_STYLE) & WS_CHILD) != 0;
+    if (embedded) {
+        // WS_CHILD coordinates are relative to the taskbar's client area.
+        ScreenToClient(tray, &childPos);
+        SetWindowPos(g.overlay, HWND_TOP, childPos.x, childPos.y, pillW, pillH,
+                     SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+    g.overlayPainted = false;
+    PaintOverlay();
+    if (!g.overlayPainted) { g.overlayPainted = true; g.trayKey = TrayKey(); UpdateOverlayTip(); }
+    return g.overlayVisible;
+}
+
+
+// ---------------------------------------------------------------------------
+// Right click only: the two things that are not shown by the icon itself.
+// Left click deliberately does nothing.
+// ---------------------------------------------------------------------------
+static void ShowTrayMenu(HWND owner, POINT pt) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const bool autoOn = IsAutostartEnabled();
+    AppendMenuW(menu, MF_STRING | (autoOn ? MF_CHECKED : MF_UNCHECKED), ID_AUTOSTART, L"开机自启");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_EXIT, L"退出");
+    SetForegroundWindow(owner);
+    const UINT cmd = UINT(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, owner, nullptr));
+    DestroyMenu(menu);
+    if (cmd == ID_AUTOSTART) ToggleAutostart();
+    else if (cmd == ID_EXIT) DestroyWindow(g.hwnd);
+    PostMessageW(owner, WM_NULL, 0, 0);
+}
+
+static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return TRUE;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_TIMER:
+        if (wp == TIMER_TIP) {
+            KillTimer(hwnd, TIMER_TIP);
+            POINT pt{};
+            RECT wr{};
+            if (GetCursorPos(&pt) && GetWindowRect(hwnd, &wr) && PtInRect(&wr, pt)) ShowOverlayTip();
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_MOUSEMOVE:
+        if (g.tip) {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            // Show immediately; the old 300 ms delay felt laggy. Only arm a
+            // timer fallback when the overlay is temporarily covered.
+            if (!g.tipShown && g.tipText[0]) {
+                // A sleeping mouse wakes on movement. Its new reading should
+                // already be visible on the very first hover, not one poll later.
+                if (!g.preview && (g.link == LINK_ASLEEP || g.link == LINK_WAITING ||
+                                   g.link == LINK_UNRESPONSIVE)) PollNow();
+                ShowOverlayTip();
+            }
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        KillTimer(hwnd, TIMER_TIP);
+        HideOverlayTip();
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+        // V22: fixed beside the tray, left clicks do nothing.
+        return 0;
+    case WM_RBUTTONUP:
+    case WM_CONTEXTMENU: {
+        KillTimer(hwnd, TIMER_TIP);
+        HideOverlayTip();
+        POINT pt{};
+        GetCursorPos(&pt);
+        ShowTrayMenu(hwnd, pt);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_NCDESTROY: {
+        if (g.overlay == hwnd) {
+            g.overlay = nullptr;
+            g.tip = nullptr;
+            g.overlayVisible = false;
+            g.tipShown = false;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+static bool CreateOverlay(HINSTANCE instance) {
+    WNDCLASSEXW oc{};
+    oc.cbSize = sizeof(oc);
+    oc.lpfnWndProc = OverlayProc;
+    oc.hInstance = instance;
+    oc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    oc.lpszClassName = kOverlayClass;
+    if (!RegisterClassExW(&oc)) return false;
+    g.overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                kOverlayClass, L"鼠量", WS_POPUP, 0, 0, 80, 28,
+                                nullptr, nullptr, instance, nullptr);
+    if (!g.overlay) return false;
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_WIN95_CLASSES;
+    InitCommonControlsEx(&icc);
+    g.tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX | TTS_NOANIMATE | TTS_NOFADE, CW_USEDEFAULT, CW_USEDEFAULT,
+                            CW_USEDEFAULT, CW_USEDEFAULT, g.overlay, nullptr, instance, nullptr);
+    if (g.tip) {
+        SetWindowPos(g.tip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SendMessageW(g.tip, TTM_SETMAXTIPWIDTH, 0, 520);
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE;
+        ti.hwnd = g.overlay;
+        ti.uId = reinterpret_cast<UINT_PTR>(g.overlay);
+        ti.lpszText = g.tipText;
+        SendMessageW(g.tip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+    return true;
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_TIMER:
+        if (wp == TIMER_DEBOUNCE) { KillTimer(hwnd, TIMER_DEBOUNCE); PollNow(); }
+        else if (wp == TIMER_POLL) PollNow();
+        else if (wp == TIMER_LAYOUT) LayoutOverlay();
+        return 0;
+    case WM_DEVICECHANGE:
+        if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVICEREMOVECOMPLETE || wp == DBT_DEVNODES_CHANGED)
+            SetTimer(hwnd, TIMER_DEBOUNCE, 350, nullptr);
+        return TRUE;
+    case WM_POWERBROADCAST:
+        if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)
+            SetTimer(hwnd, TIMER_DEBOUNCE, 600, nullptr);
+        return TRUE;
+    case WM_DISPLAYCHANGE:
+    case WM_DPICHANGED:
+        LayoutOverlay();
+        g.trayKey = 0;
+        UpdateTray(true);
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (lp && _wcsicmp(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet") == 0) {
+            const bool nowLight = ReadTaskbarLight();
+            if (nowLight != g.taskbarLight) {
+                g.taskbarLight = nowLight;
+                g.trayKey = 0;
+                g.overlayPainted = false;
+                UpdateTray(true);
+            }
+        }
+        return 0;
+    case WM_DESTROY:
+        if (g.tip) { DestroyWindow(g.tip); g.tip = nullptr; }
+        if (g.overlay) { DestroyWindow(g.overlay); g.overlay = nullptr; }
+        PostQuitMessage(0);
+        return 0;
+    default:
+        if (msg == g.taskbarMsg && msg != 0) {
+            g.trayKey = 0;
+            if (!g.overlay) CreateOverlay(g.instance);
+            LayoutOverlay();
+            UpdateTray(true);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup, preview-only simulation, and clean shutdown
+// ---------------------------------------------------------------------------
+#ifdef PREVIEW_STATES
+static void ApplyPreviewState(const wchar_t* cmd) {
+    if (!wcsstr(cmd, L"--preview")) return;
+    g.preview = true;
+    if (wcsstr(cmd, L"--darkbar")) g.taskbarLight = false;
+    if (const wchar_t* p = wcsstr(cmd, L"--width=")) g.previewWidth = _wtoi(p + 8);
+    if (const wchar_t* p = wcsstr(cmd, L"--height=")) g.previewHeight = _wtoi(p + 9);
+    g.hasReading = true;
+    g.percent = 68; g.millivolts = 3920; g.charging = false; g.link = LINK_CONNECTED;
+    if (wcsstr(cmd, L"lowcharge")) { g.percent = 12; g.millivolts = 3580; g.charging = true; }
+    else if (wcsstr(cmd, L"charging")) { g.charging = true; g.millivolts = 4150; }
+    else if (wcsstr(cmd, L"low")) { g.percent = 12; g.millivolts = 3580; }
+    else if (wcsstr(cmd, L"mid")) { g.percent = 38; g.millivolts = 3730; }
+    else if (wcsstr(cmd, L"single")) { g.percent = 7; g.millivolts = 3520; }
+    else if (wcsstr(cmd, L"full")) { g.percent = 100; g.millivolts = 4260; g.charging = true; }
+    else if (wcsstr(cmd, L"sleep")) { g.link = LINK_ASLEEP; g.charging = false; }
+    else if (wcsstr(cmd, L"empty")) { g.hasReading = false; g.link = LINK_NO_RECEIVER; g.percent = 0; }
+}
+
+// High-resolution, transparent PNG export for the design/QA preview only.
+// The taskbar itself can never show more pixels than its 32 px logical slot,
+// but the same vector renderer can produce pristine 1024 px artwork.
+static bool ExportPreviewPng(const wchar_t* path, int px) {
+    if (px < 64 || px > 2048) return false;
+    Gp::Bitmap art(px, px, PixelFormat32bppPARGB);
+    if (!RenderIOSBattery(art, px, px)) return false;
+    // Save as straight alpha PNG (PARGB image encoders write premultiplied RGB).
+    Gp::Bitmap straight(px, px, PixelFormat32bppARGB);
+    {
+        Gp::Graphics g(&straight);
+        g.SetCompositingMode(Gp::CompositingModeSourceCopy);
+        g.DrawImage(&art, 0, 0, px, px);
+    }
+    UINT count = 0, bytes = 0;
+    Gp::GetImageEncodersSize(&count, &bytes);
+    if (!bytes) return false;
+    auto* info = static_cast<Gp::ImageCodecInfo*>(HeapAlloc(GetProcessHeap(), 0, bytes));
+    if (!info) return false;
+    bool ok = false;
+    if (Gp::GetImageEncoders(count, bytes, info) == Gp::Ok) {
+        for (UINT i = 0; i < count; ++i) {
+            if (wcscmp(info[i].MimeType, L"image/png") == 0) {
+                ok = straight.Save(path, &info[i].Clsid, nullptr) == Gp::Ok;
+                break;
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, info);
+    return ok;
+}
+#endif
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmd, int) {
+    // The manifest also requests PerMonitorV2; this keeps preview builds crisp
+    // even when compiled without the resource script.
+    if (HMODULE user = GetModuleHandleW(L"user32.dll")) {
+        using SetCtx = BOOL(WINAPI*)(HANDLE);
+        if (auto setCtx = reinterpret_cast<SetCtx>(GetProcAddress(user, "SetProcessDpiAwarenessContext")))
+            setCtx(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)));
+    }
+    g.instance = instance;
+    wchar_t cmdCopy[1024]; StringCchCopyW(cmdCopy, ARRAYSIZE(cmdCopy), cmd ? cmd : L"");
+    g.taskbarLight = ReadTaskbarLight();
+#ifdef PREVIEW_STATES
+    ApplyPreviewState(cmdCopy);
+#endif
+    if (!g.preview) { ClearOverlayPosition(); LoadChargeAnchor(); } // fixed position; restore trusted battery anchor
+    g.instanceMutex = CreateMutexW(nullptr, FALSE, kMutex);
+    if (g.instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(g.instanceMutex);
+        return 0;
+    }
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = instance;
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    wc.hIconSm = wc.hIcon;
+    wc.lpszClassName = kClass;
+    if (!RegisterClassExW(&wc)) return 1;
+    // A hidden message-only-style top-level window: never shown, never painted.
+    g.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kClass, L"鼠量", WS_OVERLAPPED,
+                             0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+    if (!g.hwnd) return 1;
+    g.taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    {
+        GUID guid{}; HidD_GetHidGuid(&guid);
+        DEV_BROADCAST_DEVICEINTERFACE_W f{};
+        f.dbcc_size = sizeof(f);
+        f.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+        f.dbcc_classguid = guid;
+        g.hidNotify = RegisterDeviceNotificationW(g.hwnd, &f, DEVICE_NOTIFY_WINDOW_HANDLE);
+    }
+    Gp::GdiplusStartupInput gdipInput;
+    if (Gp::GdiplusStartup(&gdiToken, &gdipInput, nullptr) != Gp::Ok) return 1;
+#ifdef PREVIEW_STATES
+    if (const wchar_t* ex = wcsstr(cmdCopy, L"--export=")) {
+        wchar_t outPath[1024]{};
+        StringCchCopyW(outPath, ARRAYSIZE(outPath), ex + 9);
+        if (wchar_t* space = wcschr(outPath, L' ')) *space = 0;
+        int px = 1024;
+        if (const wchar_t* sz = wcsstr(cmdCopy, L"--size=")) px = _wtoi(sz + 7);
+        const bool ok = ExportPreviewPng(outPath, px);
+        if (g.instanceMutex) CloseHandle(g.instanceMutex);
+        Gp::GdiplusShutdown(gdiToken);
+        return ok ? 0 : 2;
+    }
+#endif
+    // Fixed 1×2 taskbar child immediately left of the tray; no drag/persistence.
+    if (CreateOverlay(instance)) {
+        LayoutOverlay();
+        SetTimer(g.hwnd, TIMER_LAYOUT, 500, nullptr);
+    }
+    UpdateTray(true);
+    PollNow();
+    MSG m{};
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    CloseReceiver();
+    if (g.hidNotify) UnregisterDeviceNotification(g.hidNotify);
+    if (g.instanceMutex) CloseHandle(g.instanceMutex);
+    Gp::GdiplusShutdown(gdiToken);
+    return int(m.wParam);
+}

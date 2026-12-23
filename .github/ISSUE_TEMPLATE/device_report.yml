@@ -1,0 +1,47 @@
+name: 新鼠标兼容性反馈
+description: 帮助验证其他品牌的电量读取
+labels: [compatibility]
+body:
+  - type: input
+    id: mouse
+    attributes:
+      label: 品牌与型号
+      placeholder: 例：Logitech G304 / 罗技 M720
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: 连接方式
+      options: [2.4GHz 接收器, 蓝牙, USB 有线, 不确定]
+    validations:
+      required: true
+  - type: dropdown
+    id: official
+    attributes:
+      label: 官方软件里能看到电量吗？
+      options: [是, 否, 未安装官方软件]
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: 鼠量显示与实际状态
+      description: 是否显示 --、数字是否准确、充电时显示什么、休眠后多久更新。
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: MouseMeterDiag 报告
+      description: tools/MouseMeterDiag.exe > report.txt 的文本；请人工移除不愿公开的信息。
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: truth
+    attributes:
+      label: 确认
+      options:
+        - label: 这是我实际测试的设备，不是仅凭型号名称猜测。
+          required: true

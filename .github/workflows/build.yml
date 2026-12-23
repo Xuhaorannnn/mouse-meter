@@ -1,0 +1,36 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.15.2
+      - name: Build MouseMeter
+        shell: pwsh
+        run: |
+          $zig = (Get-Command zig).Source
+          ./build.ps1 -Zig $zig -OutDir ./out
+      - name: Build read-only compatibility report tool
+        shell: pwsh
+        run: |
+          $zig = (Get-Command zig).Source
+          & $zig c++ -std=c++17 -Os -municode -DUNICODE -D_UNICODE -fno-exceptions -fno-rtti `
+            ./tools/MouseMeterDiag.cpp -o ./out/MouseMeterDiag.exe -static -s -lsetupapi -lhid -lole32
+      - name: Checksums
+        shell: pwsh
+        run: Get-FileHash ./out/MouseMeter.exe, ./out/MouseMeterDiag.exe -Algorithm SHA256 | Format-Table -AutoSize
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MouseMeter-win-x64
+          path: out/
