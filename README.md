@@ -4,7 +4,7 @@
 
 **当前已安装版本：V24 beta（1.1.0-beta.1），仅 77,824 字节。**
 
-> **正在征集真实鼠标测试结果：** [你的鼠标能显示电量吗？](https://github.com/Xuhaorannnn/mouse-meter/issues/1)。目前仅 ATK 真机验证；其他品牌请先看兼容性边界，不夸大支持范围。
+> **正在征集真实鼠标测试结果：** [你的鼠标能显示电量吗？（以 Issue #2 为准）](https://github.com/Xuhaorannnn/mouse-meter/issues/2)。目前仅 ATK 真机验证；其他品牌请先看兼容性边界，不夸大支持范围。
 
 ![状态展示](showcase.png)
 
@@ -55,7 +55,7 @@ C:\Users\33509\AppData\Local\Programs\MouseMeter\MouseMeter.exe
 
 - `src/main.cpp` ~1,180 行：只保留一个当前渲染器 `RenderIOSBattery`、任务栏子窗嵌入、ATK HID、实验 PnP 回退、tooltip、右键自启/退出、预览/高分辨率导出。
 - `build.ps1`：Zig 原生编译（x64 Windows GNU，`-Os -static -s`），无运行库依赖。
-- `tools/MouseMeterDiag.exe`：只读兼容性诊断工具（23 KiB，无网络、不改文件）。运行 `MouseMeterDiag.exe > report.txt` 可列出当前鼠标设备、Windows 暴露的 PnP 电量属性、ATK 私有 HID 接口与 usage；便于用户反馈其他型号，不读取个人文件。
+- `tools/MouseMeterDiag.exe`：只读兼容性诊断工具（23 KiB，无网络、不改文件）。**直接运行即可，不接受参数**：`tools\MouseMeterDiag.exe > report.txt`。它可列出当前鼠标设备、Windows 暴露的 PnP 电量属性、ATK 私有 HID 接口与 usage；便于用户反馈其他型号，不读取个人文件。
 - `install.ps1` / `uninstall.ps1`：当前用户安装/卸载。
 - `art/*-1024.png`：1024 px 透明渲染；`showcase.png`、`preview/states.png`：状态展示图（设计稿）。
 - `..\work\main_v23_before_pnp.cpp`：V23 稳定版源备份（不含实验 PnP 回退）；`work/pnp_probe.cpp`：原生 SetupAPI 属性探测程序。
