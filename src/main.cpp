@@ -82,6 +82,20 @@ struct State {
     int tipAlpha = 0;
     int tipX = 0, tipY = 0, tipW = 0, tipH = 0;
     int pillX = 0, pillY = 0, pillW = 0, pillH = 0;
+    // Win11 briefly shows its notification bell during the Start animation in
+    // borderless-full-screen apps. That widens TrayNotifyWnd and shifts its
+    // left edge for a fraction of a second. A new horizontal target must stay
+    // stable before we follow it, otherwise the badge visibly jumps with it.
+    int pendingLayoutX = 0;
+    ULONGLONG pendingLayoutSince = 0;
+    // Normal-desktop left edge of TrayNotifyWnd. While a full-screen window
+    // (a borderless game, or the Start menu over it) covers the taskbar,
+    // Windows temporarily widens the tray by one placeholder icon. Keep using
+    // the desktop baseline so the badge stays at the exact same screen X when
+    // the taskbar rises on Win instead of flashing 28 logical pixels left.
+    int desktopTrayLeft = 0;
+    int candidateTrayLeft = 0;
+    ULONGLONG candidateTraySince = 0;
     wchar_t tipText[768]{};
 } g;
 
@@ -1052,6 +1066,38 @@ static bool EnsureOverlayEmbedded(HWND tray) {
     return true;
 }
 
+// A borderless full-screen app (or the Start menu over it) owns the pixels
+// where the taskbar lives. Windows then gives TrayNotifyWnd an extra temporary
+// slot for its notification bell. Do not use that expanded tray edge as our X
+// while the taskbar is being covered / revealed by Win.
+static bool ForegroundCoversTaskbar(const RECT& taskbar) {
+    HWND foreground = GetForegroundWindow();
+    // A zero foreground HWND happens during the Task View (Win+Tab)
+    // transition. Do not treat that momentary gap as evidence of a new
+    // desktop tray width.
+    if (!foreground || foreground == g.hwnd || foreground == g.overlay) return true;
+    RECT fr{};
+    if (!GetWindowRect(foreground, &fr)) return true;
+    if (fr.left <= taskbar.left && fr.right >= taskbar.right &&
+        fr.top < taskbar.bottom && fr.bottom >= taskbar.bottom) return true;
+    // The Start/Search surface is a CoreWindow docked to the bottom of the
+    // work area (above, not over, the taskbar). It is what Win opens while a
+    // borderless game is foreground, so it also owns the revealed-tray state.
+    wchar_t cls[64]{};
+    if (GetClassNameW(foreground, cls, 64)) {
+        // Start/Search are CoreWindow; Task View is hosted by
+        // XamlExplorerHostIslandWindow; during the shell transition the
+        // foreground can also be the taskbar or a staging window.
+        if (_wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+            _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+            _wcsicmp(cls, L"MultitaskingViewFrame") == 0 ||
+            _wcsicmp(cls, L"ForegroundStaging") == 0 ||
+            _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0) return true;
+    }
+    return false;
+}
+
 static bool LayoutOverlay() {
     if (!g.overlay) return false;
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -1083,7 +1129,31 @@ static bool LayoutOverlay() {
     }
     const int margin = MulDiv(2, int(dpi), 96);
     const int gap = MulDiv(10, int(dpi), 96);
-    const int defaultX = int(nr.left) - margin - pillW;
+    // Remember the normal desktop tray edge. Full-screen foreground windows
+    // temporarily widen TrayNotifyWnd (bell placeholder), so their measurement
+    // must not drag the badge sideways with the Win-key animation.
+    const ULONGLONG layoutNow = GetTickCount64();
+    if (ForegroundCoversTaskbar(tr)) {
+        // Shell animation: never adopt its temporary tray width as a baseline.
+        g.candidateTrayLeft = 0;
+        g.candidateTraySince = 0;
+    } else if (g.desktopTrayLeft == 0) {
+        g.desktopTrayLeft = int(nr.left);
+    } else if (int(nr.left) == g.desktopTrayLeft) {
+        g.candidateTrayLeft = 0;
+        g.candidateTraySince = 0;
+    } else if (g.candidateTrayLeft != int(nr.left)) {
+        g.candidateTrayLeft = int(nr.left);
+        g.candidateTraySince = layoutNow;
+    } else if (layoutNow - g.candidateTraySince >= 1200) {
+        // A genuine desktop layout change (new pinned tray icon, DPI change)
+        // must persist before replacing the saved anchor.
+        g.desktopTrayLeft = int(nr.left);
+        g.candidateTrayLeft = 0;
+        g.candidateTraySince = 0;
+    }
+    const int anchorLeft = g.desktopTrayLeft > 0 ? g.desktopTrayLeft : int(nr.left);
+    const int defaultX = anchorLeft - margin - pillW;
     HWND rebar = FindWindowExW(tray, nullptr, L"ReBarWindow32", nullptr);
     RECT rb{};
     const bool haveRebar = rebar && GetWindowRect(rebar, &rb);
@@ -1099,8 +1169,24 @@ static bool LayoutOverlay() {
     }
     RECT actual{};
     const bool actualOk = GetWindowRect(g.overlay, &actual) != FALSE;
-    if (g.overlayVisible && actualOk && actual.left == x && actual.top == y &&
-        actual.right - actual.left == pillW && actual.bottom - actual.top == pillH) return true;
+    const bool sameSizeAndY = actualOk && actual.top == y &&
+        actual.right - actual.left == pillW && actual.bottom - actual.top == pillH;
+    if (g.overlayVisible && sameSizeAndY) {
+        if (actual.left == x) {
+            g.pendingLayoutX = 0;
+            return true;
+        }
+        // Only horizontal tray-width jitter is debounced. Real taskbar moves
+        // (vertical change, DPI change, size change) still take effect at once.
+        const ULONGLONG now = GetTickCount64();
+        if (g.pendingLayoutX != x) {
+            g.pendingLayoutX = x;
+            g.pendingLayoutSince = now;
+            return true;
+        }
+        if (now - g.pendingLayoutSince < 1100) return true;
+    }
+    g.pendingLayoutX = 0;
     HideOverlayTip();
     g.pillX = x; g.pillY = y; g.pillW = pillW; g.pillH = pillH;
     POINT childPos{x, y};

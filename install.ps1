@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $appName = "MouseMeter"
 $installDir = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) ("Programs\" + $appName)
 $exe = Join-Path $installDir ($appName + ".exe")
-$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$runKey = "Software\Microsoft\Windows\CurrentVersion\Run"
 
 if (-not $SourceExe) {
     $candidates = @(
@@ -57,6 +57,12 @@ function Close-MouseMeterWindow {
 
 Write-Output "Installing MouseMeter for the current user..."
 Close-MouseMeterWindow
+try {
+    # Files received through a browser, chat app or archive may carry Mark-of-the-Web.
+    # Clearing it on this extracted package avoids avoidable SmartScreen prompts.
+    Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
+} catch { }
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 
 if (-not [string]::Equals($source, $exe, [StringComparison]::OrdinalIgnoreCase)) {
@@ -68,40 +74,56 @@ if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne
     (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash) {
     throw "The installed executable did not match the source file."
 }
+try { Unblock-File -LiteralPath $exe -ErrorAction SilentlyContinue } catch { }
 
 # Per-user startup: a quoted absolute path is required because it contains spaces.
-New-Item -Path $runKey -Force | Out-Null
-Set-ItemProperty -LiteralPath $runKey -Name $appName -Value ('"' + $exe + '"') -Type String
+# Write through the .NET registry API. Windows PowerShell 5.1's New-Item -Force
+# can fail on an existing Run key with "data area passed to a system call is too small".
+$run = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runKey)
+if ($null -eq $run) { throw "Could not open the current user's startup registry key." }
+try {
+    $run.SetValue($appName, ('"' + $exe + '"'), [Microsoft.Win32.RegistryValueKind]::String)
+} finally {
+    $run.Close()
+}
 
 # A Start Menu shortcut gives a convenient way to reopen the badge after choosing Exit.
 $shortcutPath = Join-Path ([Environment]::GetFolderPath("Programs")) "MouseMeter.lnk"
-$shell = New-Object -ComObject WScript.Shell
-$shortcut = $shell.CreateShortcut($shortcutPath)
-$shortcut.TargetPath = $exe
-$shortcut.WorkingDirectory = $installDir
-$shortcut.Description = "MouseMeter - one-slot mouse battery badge for the taskbar"
-$shortcut.IconLocation = $exe + ",0"
-$shortcut.Save()
-[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+try {
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($shortcutPath)
+    $shortcut.TargetPath = $exe
+    $shortcut.WorkingDirectory = $installDir
+    $shortcut.Description = "MouseMeter - mouse battery beside the system tray"
+    $shortcut.IconLocation = $exe + ",0"
+    $shortcut.Save()
+    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)
+} catch {
+    Write-Warning "The app is installed, but the optional Start Menu shortcut could not be created."
+}
 
 # Start the installed copy. The one-slot badge appears by itself.
 $final = Start-Process -FilePath $exe -PassThru
-Start-Sleep -Milliseconds 1000
+Start-Sleep -Milliseconds 1500
 $final.Refresh()
 if ($final.HasExited) {
-    throw "MouseMeter was installed but its first launch exited unexpectedly."
+    throw ("MouseMeter was installed but its first launch exited unexpectedly (exit code " + $final.ExitCode + "). Try running MouseMeter.exe directly from the extracted folder.")
 }
 
-# Windows 11 remembers tray visibility per executable. Promote the real
-# notification icon so it sits beside the system glyphs instead of overflow.
+# Remove visibility records left by old beta builds that used a native tray
+# icon. Current builds draw their own badge and need no notification-area entry.
 $notifyRoot = "HKCU:\Control Panel\NotifyIconSettings"
 if (Test-Path -LiteralPath $notifyRoot) {
     Get-ChildItem -LiteralPath $notifyRoot -ErrorAction SilentlyContinue |
         Where-Object { (Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue).ExecutablePath -ieq $exe } |
-        ForEach-Object { Set-ItemProperty -LiteralPath $_.PSPath -Name IsPromoted -Value 1 -Type DWord }
+        ForEach-Object { Remove-Item -LiteralPath $_.PSPath -Force -ErrorAction SilentlyContinue }
 }
 
-$registered = (Get-ItemProperty -LiteralPath $runKey -Name $appName).$appName
+$readRun = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runKey, $false)
+$registered = $null
+if ($null -ne $readRun) {
+    try { $registered = $readRun.GetValue($appName) } finally { $readRun.Close() }
+}
 if ($registered -ne ('"' + $exe + '"')) {
     throw "The startup registration could not be verified."
 }
@@ -110,3 +132,4 @@ Write-Output ("Installed:   " + $exe)
 Write-Output ("Autostart:   enabled for current user")
 Write-Output ("Shortcut:    " + $shortcutPath)
 Write-Output ("Process ID:  " + $final.Id)
+Write-Output "Installed successfully. The badge should now appear just left of the system-tray arrow."

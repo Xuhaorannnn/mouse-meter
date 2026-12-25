@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 $appName = "MouseMeter"
 $installDir = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) ("Programs\" + $appName)
 $exe = Join-Path $installDir ($appName + ".exe")
-$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$runKey = "Software\Microsoft\Windows\CurrentVersion\Run"
 $settingsKey = "HKCU:\Software\MouseMeter"
 $shortcutPath = Join-Path ([Environment]::GetFolderPath("Programs")) "MouseMeter.lnk"
 
@@ -42,10 +42,16 @@ Get-Process -Name $appName -ErrorAction SilentlyContinue | ForEach-Object {
 }
 Start-Sleep -Milliseconds 300
 
-# Remove only this app's per-user startup value and settings.
-$runProps = Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue
-if ($runProps -and $runProps.PSObject.Properties.Name -contains $appName) {
-    Remove-ItemProperty -LiteralPath $runKey -Name $appName
+# Remove only this app's per-user startup value and settings. Use the .NET
+# registry API here as well: some Windows PowerShell 5.1 systems have problems
+# with registry-provider writes on the existing Run key.
+$run = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runKey, $true)
+if ($null -ne $run) {
+    try {
+        if ($null -ne $run.GetValue($appName)) { $run.DeleteValue($appName, $false) }
+    } finally {
+        $run.Close()
+    }
 }
 if (Test-Path -LiteralPath $settingsKey) {
     Remove-Item -LiteralPath $settingsKey -Recurse -Force
